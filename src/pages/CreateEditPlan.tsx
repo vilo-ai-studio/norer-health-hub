@@ -20,6 +20,7 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { ArrowLeft, Save, Plus, PlusCircle, Search, ChevronDown, ChevronUp, Copy, BookOpen, Clock, Activity, AlertCircle, Edit3, Trash2, CheckCircle2, MoreHorizontal, ClipboardList, Settings, Bookmark, Droplets, Pill, FileText, X, GripVertical, RotateCcw } from 'lucide-react';
 import { SmaeIngredientePicker } from '@/components/SmaeIngredientePicker';
 import api from '@/lib/api';
+import { menuSaveErrorToast } from '@/lib/menuSaveError';
 import { Menu, TiempoComida, Ingrediente, Plan, Platillo } from '@/types';
 import { formatDecimal } from '@/lib/format';
 import { useToast } from '@/hooks/use-toast';
@@ -1090,7 +1091,7 @@ export const CreateEditPlanForm = ({
         navigate(isBasePlan ? '/planes' : `/pacientes/${pacienteId}/planes/${finalPlanId}`);
       }
     } catch (err: any) {
-      toast({ title: 'Error de Persistencia', description: 'No se pudo sincronizar el menú maestro.', variant: 'destructive' });
+      toast(menuSaveErrorToast(err));
     } finally {
       setSaving(false);
     }

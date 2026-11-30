@@ -1,10 +1,12 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Search, X, Check, Plus } from 'lucide-react';
 import api from '@/lib/api';
 import { useToast } from '@/components/ui/use-toast';
 import type { Ingrediente, EquivalenciaItem } from '@/types';
 import { normalizeGroup, SMAE_GROUP_LABELS } from '@/lib/smaeGroups';
 import { normalizeSmaeUnit } from '@/lib/smaeUnits';
+import { queryKeys } from '@/lib/queryKeys';
 import { amountPerBaseEquivalent, buildScaledCatalogEquivalences } from '@/lib/smaeCatalogScaling';
 
 // ─── Label legible por grupo SMAE ─────────────────────────────────────────────
@@ -69,67 +71,63 @@ interface Props {
   readonlyCatalog?: boolean;
 }
 
-// ─── Caché en módulo ─────────────────────────────────────────────────────────
-// TTL de 5 minutos como red de seguridad automática.
-// Además, se puede invalidar explícitamente llamando a invalidateSmaeCache()
-// (por ejemplo, desde EquivalenciasSMAE al guardar un cambio).
-const SMAE_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
-let _smaeCache: SmaeAlimento[] | null = null;
-let _smaeCacheTimestamp = 0;
-
-export const invalidateSmaeCache = () => {
-  _smaeCache = null;
-  _smaeCacheTimestamp = 0;
+const loadSmae = async ({ signal }: { signal: AbortSignal }): Promise<SmaeAlimento[]> => {
+  const { data } = await api.get('/api/alimentos-smae', { signal });
+  return data?.data || data || [];
 };
 
-const loadSmae = async (): Promise<SmaeAlimento[]> => {
-  const now = Date.now();
-  if (_smaeCache && (now - _smaeCacheTimestamp) < SMAE_CACHE_TTL_MS) {
-    return _smaeCache;
-  }
-  const { data } = await api.get('/api/alimentos-smae');
-  _smaeCache = data?.data || data || [];
-  _smaeCacheTimestamp = now;
-  return _smaeCache!;
-};
+const normalizeSearch = (name: string) =>
+  name.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-// ─── Componente ───────────────────────────────────────────────────────────────
-export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onUpdate, onRemove, readonlyCatalog = true }: Props) => {
+const decimalNumber = (value: string | number | undefined) =>
+  Number(String(value ?? '').trim().replace(',', '.'));
+
+export const SmaeIngredientePicker = ({ ingrediente: ing, gapByGroup, onUpdate, onRemove, readonlyCatalog = true }: Props) => {
   const { toast } = useToast();
-  const [allAlimentos, setAllAlimentos] = useState<SmaeAlimento[]>([]);
+  const queryClient = useQueryClient();
+  const { data: alimentos, isFetching: isFetchingSmae, isError: isSmaeError, refetch: refetchSmae } = useQuery({
+    queryKey: queryKeys.alimentosSmae,
+    queryFn: loadSmae,
+  });
   const [query, setQuery] = useState(ing.descripcion || '');
-  const [results, setResults] = useState<SmaeAlimento[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [isFreeText, setIsFreeText] = useState(false);
+  const searchText = normalizeSearch(query);
+  const results = useMemo(() => {
+    if (!showDropdown || searchText.length < 2 || !alimentos) return [];
+    const matches = alimentos.filter(food => normalizeSearch(food.nombre).includes(searchText));
+    const exact = matches.findIndex(food => normalizeSearch(food.nombre) === searchText);
+    if (exact > 0) matches.unshift(...matches.splice(exact, 1));
+    return matches.slice(0, 12);
+  }, [alimentos, searchText, showDropdown]);
 
-  // ─── Estado de cantidades ──────────────────────────────────────────────────
   const [cantidad, setCantidad] = useState<string>(ing.cantidad?.toString() || '');
-  // Estado interno SIEMPRE en mayúsculas: la lógica de conversión compara contra 'GR'
-  // (la BD puede traer unidades en minúsculas; el display se hace lowercase vía CSS)
   const [unidad, setUnidad] = useState(normalizeSmaeUnit(ing.unidad || 'GR'));
+  const [decimalDraft, setDecimalDraft] = useState<{ field: 'cantidad' | number; value: string } | null>(null);
 
-  // ─── smaeGrPorEq: gramos por 1 equivalencia (persiste en BD) ──────────────
-  // Si el ingrediente ya tiene este valor (reload desde BD), lo usamos directamente.
-  // Si no, lo derivamos del catálogo cuando el usuario selecciona.
-  const [smaeGrPorEq, setSmaeGrPorEq] = useState<number>(ing.smaeGrPorEq || 0);
-  const [smaePiezasPorEq, setSmaePiezasPorEq] = useState<number>(0); // piezas/porción casera por 1 eq (catálogo)
-  const [smaeGrupoKey, setSmaeGrupoKey] = useState<string>(''); // clave interna del grupo (ej. 'aoaMuyBajo')
-  const [smaeUnidadBase, setSmaeUnidadBase] = useState<string>('g'); // unidad del ancla (g, ml, etc.) — viene del catálogo
-  const [smaeUnidadPorcion, setSmaeUnidadPorcion] = useState<string>('');
-  // Código de la unidad ancla para ESTE alimento (ej. 'GR' o 'ML'). Reemplaza el 'GR' fijo
-  // que antes se usaba en toda la lógica de auto-conversión gramos↔eq.
+  const food = useMemo(() => {
+    if (!ing.descripcion || isFreeText) return undefined;
+    return ing.alimentoSmaeId
+      ? alimentos?.find(a => a.id === ing.alimentoSmaeId)
+      : alimentos?.find(a => normalizeSearch(a.nombre) === normalizeSearch(ing.descripcion));
+  }, [alimentos, ing.alimentoSmaeId, ing.descripcion, isFreeText]);
+  const smaeUnidadBase = food?.unidadBase || 'g';
   const anchorUnit = unidadBaseToCode(smaeUnidadBase);
+  const smaeGrPorEq = ing.smaeGrPorEq || amountPerBaseEquivalent(food?.pesoGramos, food?.equivalentesBase);
+  const smaeUnidadPorcion = normalizeSmaeUnit(food?.unidadPorcion);
+  const smaePiezasPorEq = smaeUnidadPorcion ? amountPerBaseEquivalent(food?.cantidadPorcion, food?.equivalentesBase) : 0;
 
   // A saved portion is an explicit relation in its own unit, even without a catalog match.
   const savedPortion = useRef({
     description: ing.descripcion,
     unit: normalizeSmaeUnit(ing.unidad || 'GR'),
-    perEq: Number(ing.equivalencias?.[0]?.cantidad ?? ing.eqCantidad) > 0
+    perEq: decimalNumber(ing.equivalencias?.[0]?.cantidad ?? ing.eqCantidad) > 0
       ? amountPerBaseEquivalent(ing.cantidad, ing.equivalencias?.[0]?.cantidad ?? ing.eqCantidad) : 0,
   });
-  const portionPerEquivalent = () =>
+  const portionPerEq =
     unidad === anchorUnit && smaeGrPorEq > 0 ? smaeGrPorEq
       : unidad === smaeUnidadPorcion && smaePiezasPorEq > 0 ? smaePiezasPorEq
-        : catalogSyncedFor.current !== ing.descripcion && ing.descripcion === savedPortion.current.description && unidad === savedPortion.current.unit
+        : !food && !isFreeText && ing.descripcion === savedPortion.current.description && unidad === savedPortion.current.unit
           ? savedPortion.current.perEq : 0;
 
   // ─── Multi-equivalencias ───────────────────────────────────────────────────
@@ -174,42 +172,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
   const [isSavingQuick, setIsSavingQuick] = useState(false);
 
   const wrapperRef = useRef<HTMLDivElement>(null);
-  const hasUserTyped = useRef(false);
-  const lastSentUpdate = useRef<string>('');
-  const isFocused = useRef(false); // Bloqueo de sincronización mientras se escribe
-  // Guard: evita que el efecto de sincronización del catálogo se dispare más de una vez
-  // por descripción de ingrediente, previniendo el loop de re-renders que crashea en Windows.
-  const catalogSyncedFor = useRef<string>('');
-
-  // ─── Carga catálogo una sola vez ───────────────────────────────────────────
-  useEffect(() => { loadSmae().then(setAllAlimentos); }, []);
-
-  // Load conversion metadata without rewriting the saved amount on opening a plan.
-  useEffect(() => {
-    if (allAlimentos.length === 0 || !ing.descripcion) return;
-    // Guard: si ya sincronizamos este ingrediente, no volver a hacerlo para evitar
-    // el loop onUpdate → prop change → useEffect → onUpdate en navegadores Windows.
-    if (catalogSyncedFor.current === ing.descripcion) return;
-    const match = ing.alimentoSmaeId
-      ? allAlimentos.find(a => a.id === ing.alimentoSmaeId)
-      : allAlimentos.find(a => a.nombre === ing.descripcion);
-    if (match) {
-      // Marcar como sincronizado ANTES de hacer cualquier setState/onUpdate
-      catalogSyncedFor.current = ing.descripcion;
-
-      const baseEq = match.equivalentesBase && match.equivalentesBase > 0 ? match.equivalentesBase : 1;
-      if (smaePiezasPorEq === 0 && match.cantidadPorcion && match.unidadPorcion?.trim()) {
-        setSmaePiezasPorEq(amountPerBaseEquivalent(match.cantidadPorcion, baseEq));
-      }
-      if (!smaeGrupoKey && match.grupo) setSmaeGrupoKey(match.grupo);
-      if (match.unidadBase && match.unidadBase !== smaeUnidadBase) setSmaeUnidadBase(match.unidadBase);
-      if (match.unidadPorcion) setSmaeUnidadPorcion(normalizeSmaeUnit(match.unidadPorcion));
-
-      const catalogAnchor = amountPerBaseEquivalent(match.pesoGramos, baseEq);
-      if (catalogAnchor > 0 && !ing.smaeGrPorEq) setSmaeGrPorEq(catalogAnchor);
-
-    }
-  }, [allAlimentos, ing.descripcion]);
+  const editingEquivalences = useRef<EquivalenciaItem[] | null>(null);
 
   // ─── Cerrar dropdown al hacer clic afuera ─────────────────────────────────
   useEffect(() => {
@@ -226,18 +189,15 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
   useEffect(() => {
     // Si el usuario está activamente editando este ingrediente, NO sincronizamos
     // cantidad o equivalencias desde props para evitar el "congelamiento" o saltos.
-    if (isFocused.current) return;
+    if (editingEquivalences.current) return;
 
     const propCant = ing.cantidad?.toString() || '';
     if (propCant !== cantidad) setCantidad(propCant);
     if (normalizeSmaeUnit(ing.unidad || 'GR') !== unidad.toUpperCase()) setUnidad(normalizeSmaeUnit(ing.unidad || 'GR'));
 
-    const effectiveGrPorEq = ing.smaeGrPorEq || 0;
-    if (effectiveGrPorEq > 0 && effectiveGrPorEq !== smaeGrPorEq) setSmaeGrPorEq(effectiveGrPorEq);
-
     if (ing.descripcion !== query) {
       setQuery(ing.descripcion || '');
-      hasUserTyped.current = false;
+      setIsFreeText(false);
     }
 
     const nextEquivs = initEquivs();
@@ -246,25 +206,12 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
     }
   }, [ing]);
 
-  // ─── Filtro de búsqueda ────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!hasUserTyped.current) return;
-    if (!query || query.length < 2) { setResults([]); return; }
-    const q = query.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const filtered = allAlimentos.filter(a => {
-      const name = a.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      return name.includes(q);
-    }).slice(0, 12);
-    setResults(filtered);
-    setShowDropdown(filtered.length > 0);
-  }, [query, allAlimentos]);
+  const openSearch = () => {
+    if (!showDropdown) void refetchSmae({ cancelRefetch: false });
+    setShowDropdown(true);
+  };
 
-  // Keep proportional equivalents to the same two decimal precision as quantities.
-  const roundEq = (val: number): number => Number(val.toFixed(2));
-
-  // ─── Función inversa: calcular gramos a partir de eq ─────────────────────
-  const eqToGr = (eq: number, grxeq: number): number =>
-    grxeq > 0 ? parseFloat((eq * grxeq).toFixed(2)) : 0;
+  const roundMeasure = (value: number) => Number(value.toFixed(2));
 
   // ─── Seleccionar alimento del catálogo ────────────────────────────────────
   const handleSelect = (alimento: SmaeAlimento) => {
@@ -274,14 +221,13 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
       return;
     }
     setQuery(alimento.nombre);
+    setIsFreeText(false);
     setShowDropdown(false);
 
     const baseEq = alimento.equivalentesBase && alimento.equivalentesBase > 0 ? alimento.equivalentesBase : 1;
     const grPorEq = amountPerBaseEquivalent(alimento.pesoGramos, baseEq);
     const grupoKey = alimento.grupo;
     const eqLabel = GRUPO_LABELS[grupoKey] || grupoKey;
-    const grupoColor = GRUPO_COLORS[grupoKey] || '#8a8a8a';
-
     // Porción por defecto: porción casera si existe, si no la unidad ancla del alimento
     const hasHouseholdPortion = Number(alimento.cantidadPorcion) > 0 && Boolean(alimento.unidadPorcion?.trim()) &&
       normalizeSmaeUnit(alimento.unidadPorcion) !== unidadBaseToCode(alimento.unidadBase);
@@ -304,15 +250,10 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
     const eqsExtra = Array.isArray(alimento.equivalencias) ? alimento.equivalencias : [];
     const allEquivs = buildScaledCatalogEquivalences(eqLabel, baseEq, eqVal, eqsExtra);
 
-    setSmaeGrPorEq(grPorEq);
-    setSmaePiezasPorEq(hasHouseholdPortion ? amountPerBaseEquivalent(alimento.cantidadPorcion, baseEq) : 0);
-    setSmaeGrupoKey(grupoKey);
-    setSmaeUnidadBase(alimento.unidadBase || 'g');
-    setSmaeUnidadPorcion(normalizeSmaeUnit(alimento.unidadPorcion));
     setCantidad(finalCant.toString());
     setUnidad(uFinal);
     setEquivalencias(allEquivs);
-    const updates: Partial<Ingrediente> = {
+    onUpdate({
       descripcion: alimento.nombre,
       cantidad: finalCant,
       unidad: uFinal,
@@ -321,141 +262,96 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
       equivalencias: allEquivs,
       eqCantidad: eqVal,
       eqGrupo: eqLabel,
-    };
-
-    onUpdate(updates);
-
-    // Guardar lo que enviamos para no sobrescribirnos en el useEffect
-    lastSentUpdate.current = JSON.stringify({
-      cantidad: updates.cantidad,
-      unidad: updates.unidad,
-      descripcion: updates.descripcion,
-      equivalencias: updates.equivalencias,
-      smaeGrPorEq: updates.smaeGrPorEq
     });
   };
 
-  // ─── Cambio en GRAMOS (o cualquier cantidad) → recalcular eq ─────────────
-  // Prioridad: 1) ancla smaeGrPorEq en GR  2) ancla inferida  3) sin ancla
-  const handleCantidadChange = (val: string) => {
-    const num = Number(val.trim().replace(',', '.'));
-    setCantidad(val);
-
-    if (!Number.isFinite(num) || num < 0) {
-      toast({ title: 'Cantidad no válida', description: 'Introduce una cantidad mayor o igual a cero.' });
-      setCantidad(cantidad);
-      return;
-    }
-
-    // Leer ancla actual
-    const activeAnchor = smaeGrPorEq;
-    const workingUnidad = unidad;
-    const firstEqNum = parseFloat(equivalencias[0]?.cantidad?.toString() || '0');
-
-    const portionPerEq = portionPerEquivalent();
-    if (!(portionPerEq > 0)) {
-      toast({ title: 'Cantidad ajustada manualmente', description: 'No hay una conversión válida para esta unidad. Se conservaron las equivalencias; revisa la porción en el catálogo SMAE.' });
-      onUpdate({ cantidad: num, unidad });
-      return;
-    }
-
-    if (portionPerEq > 0) {
-      const eqVal = roundEq(num / portionPerEq);
-
-      const scale = firstEqNum > 0 ? eqVal / firstEqNum : 0;
-      const newEquivs = equivalencias.map((e, i) => {
-        if (i === 0) return { ...e, cantidad: eqVal };
-        const oldVal = parseFloat(e.cantidad?.toString() || '0');
-        if (oldVal <= 0 || firstEqNum <= 0) return e;
-        return { ...e, cantidad: roundEq(oldVal * scale) };
-      });
-      setEquivalencias(newEquivs);
-      onUpdate({
-        cantidad: num, unidad: workingUnidad,
-        equivalencias: newEquivs,
-        eqCantidad: eqVal,
-        eqGrupo: newEquivs[0]?.grupo,
-        smaeGrPorEq: activeAnchor,
-      });
-      lastSentUpdate.current = JSON.stringify({ cantidad: num, unidad: workingUnidad, descripcion: query, equivalencias: newEquivs, smaeGrPorEq: activeAnchor });
-    } else {
-      // Sin ancla: guardamos solo la cantidad sin tocar las eq
-      onUpdate({ cantidad: num, unidad: workingUnidad, smaeGrPorEq: 0 });
-      lastSentUpdate.current = JSON.stringify({ cantidad: num, unidad: workingUnidad, descripcion: query, equivalencias, smaeGrPorEq: 0 });
-    }
+  const readDecimalDraft = (field: 'cantidad' | number, value: string) => {
+    const trimmed = value.trim();
+    if (!/^\d*(?:[.,]\d*)?$/.test(trimmed)) return;
+    const parsed = /\d/.test(trimmed) ? decimalNumber(trimmed) : undefined;
+    if (parsed !== undefined && !Number.isFinite(parsed)) return;
+    setDecimalDraft({ field, value });
+    return parsed;
   };
 
-  // ─── Cambio en EQ (primer grupo o cualquiera) ─────────────────────────────
-  // Si idx === 0 y tiene ancla SMAE, el cambio regenera la cantidad con exactitud
-  const handleEqChange = (idx: number, val: string) => {
-    const eqNum = val.trim() ? Number(val.trim().replace(',', '.')) : NaN;
-    if (val.trim() && (!Number.isFinite(eqNum) || eqNum < 0)) {
-      toast({ title: 'Equivalencias no válidas', description: 'Introduce un valor mayor o igual a cero.' });
-      return;
-    }
-    const oldEquivs = [...equivalencias];
-    const oldEq0 = parseFloat(oldEquivs[0]?.cantidad?.toString() || '0');
-    if (idx === 0 && Number.isFinite(eqNum) && eqNum >= 0 &&
-      !(portionPerEquivalent() > 0)) {
-      toast({ title: 'No se puede convertir esta unidad', description: 'Se conservó la cantidad original. Revisa la relación de porción en el catálogo SMAE o ajusta la cantidad manualmente.' });
-      return;
-    }
+  const startDecimalEdit = () => {
+    editingEquivalences.current = equivalencias;
+  };
 
-    // Guardamos el valor raw mientras el usuario escribe; si es número lo almacenamos como tal
-    // Si el cambio es en idx 0, escalamos también las equivalencias secundarias proporcionalmente
-    const scaleSecondary = idx === 0 && Number.isFinite(eqNum) && eqNum >= 0 && oldEq0 > 0;
-    const newEquivs = oldEquivs.map((e, i) => {
-      if (i === idx) return { ...e, cantidad: isNaN(eqNum) ? val : eqNum };
-      if (scaleSecondary) {
-        const oldVal = parseFloat(e.cantidad?.toString() || '0');
-        if (oldVal > 0) return { ...e, cantidad: roundEq(oldVal * (eqNum / oldEq0)) };
-      }
-      return e;
-    });
-    setEquivalencias(newEquivs);
+  const finishDecimalEdit = () => {
+    editingEquivalences.current = null;
+    setDecimalDraft(null);
+  };
 
-    // Leer ancla actual
-    const activeAnchor = smaeGrPorEq;
-
-    const updates: Partial<Ingrediente> = {
-      equivalencias: newEquivs,
-      eqCantidad: Number(newEquivs[0]?.cantidad) || 0,
-      eqGrupo: newEquivs[0].grupo,
-      smaeGrPorEq: activeAnchor,
-    };
-
-    // Si es el primer grupo y el número es válido, recalculamos la cantidad
-    if (idx === 0 && !isNaN(eqNum) && eqNum >= 0) {
-      const newAmount = eqToGr(eqNum, portionPerEquivalent());
-      setCantidad(newAmount.toString());
-      updates.cantidad = newAmount;
-    }
-
-    onUpdate(updates);
-
-    lastSentUpdate.current = JSON.stringify({
-      cantidad: updates.cantidad ?? Number(cantidad),
-      unidad: updates.unidad ?? unidad,
-      descripcion: query,
-      equivalencias: updates.equivalencias ?? equivalencias,
-      smaeGrPorEq: activeAnchor
+  const scaleEquivalences = (nextBase: number) => {
+    // Keep the starting ratio while typing, even if the draft passes through zero.
+    const reference = editingEquivalences.current ?? equivalencias;
+    const base = decimalNumber(reference[0]?.cantidad);
+    return equivalencias.map((eq, idx) => {
+      if (idx === 0) return { ...eq, cantidad: nextBase };
+      const original = decimalNumber(reference[idx]?.cantidad);
+      return base > 0 && original > 0 ? { ...eq, cantidad: roundMeasure(original * (nextBase / base)) } : eq;
     });
   };
 
-  const updateEquiv = (idx: number, field: 'cantidad' | 'grupo', val: string, shouldNormalize = false) => {
-    if (field === 'cantidad') {
-      handleEqChange(idx, val);
+  const handleCantidadChange = (value: string) => {
+    const amount = readDecimalDraft('cantidad', value);
+    if (amount === undefined) return;
+    setCantidad(String(amount));
+
+    if (!(portionPerEq > 0) || !equivalencias[0]?.grupo) {
+      onUpdate({ cantidad: amount, unidad });
       return;
     }
-    const finalVal = shouldNormalize ? normalizeGroup(val) : val;
-    const newEquivs = equivalencias.map((e, i) =>
-      i === idx ? { ...e, [field]: finalVal } : e
-    );
-    setEquivalencias(newEquivs);
+
+    const nextBase = roundMeasure(amount / portionPerEq);
+    const nextEquivs = scaleEquivalences(nextBase);
+    setEquivalencias(nextEquivs);
     onUpdate({
-      equivalencias: newEquivs,
-      eqCantidad: parseFloat(newEquivs[0].cantidad.toString()) || 0,
-      eqGrupo: newEquivs[0].grupo,
+      cantidad: amount,
+      unidad,
+      equivalencias: nextEquivs,
+      eqCantidad: nextBase,
+      eqGrupo: nextEquivs[0].grupo,
+      smaeGrPorEq,
+    });
+  };
+
+  const handleEqChange = (idx: number, value: string) => {
+    const nextEq = readDecimalDraft(idx, value);
+    if (nextEq === undefined) return;
+
+    const canConvert = idx === 0 && portionPerEq > 0;
+    const nextEquivs = canConvert
+      ? scaleEquivalences(nextEq)
+      : equivalencias.map((eq, i) => i === idx ? { ...eq, cantidad: nextEq } : eq);
+
+    setEquivalencias(nextEquivs);
+    const updates: Partial<Ingrediente> = {
+      equivalencias: nextEquivs,
+      eqCantidad: decimalNumber(nextEquivs[0].cantidad),
+      eqGrupo: nextEquivs[0].grupo,
+      smaeGrPorEq,
+    };
+
+    if (canConvert) {
+      const amount = roundMeasure(nextEq * portionPerEq);
+      setCantidad(String(amount));
+      updates.cantidad = amount;
+    }
+
+    onUpdate(updates);
+  };
+
+  const updateEquivGroup = (idx: number, value: string) => {
+    const nextEquivs = equivalencias.map((eq, i) =>
+      i === idx ? { ...eq, grupo: normalizeGroup(value) } : eq
+    );
+    setEquivalencias(nextEquivs);
+    onUpdate({
+      equivalencias: nextEquivs,
+      eqCantidad: decimalNumber(nextEquivs[0].cantidad) || 0,
+      eqGrupo: nextEquivs[0].grupo,
     });
   };
 
@@ -463,7 +359,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
   const selectGrupoForEquiv = (idx: number, grupo: string) => {
     // Clear the input override
     setGrupoInputValues(prev => { const next = { ...prev }; delete next[idx]; return next; });
-    updateEquiv(idx, 'grupo', grupo, true);
+    updateEquivGroup(idx, grupo);
     setFocusedEquivIdx(null);
   };
 
@@ -471,7 +367,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
   const commitGrupoInput = (idx: number) => {
     const rawVal = grupoInputValues[idx] ?? equivalencias[idx]?.grupo ?? '';
     if (rawVal.trim()) {
-      updateEquiv(idx, 'grupo', rawVal, true);
+      updateEquivGroup(idx, rawVal);
     }
     setGrupoInputValues(prev => { const next = { ...prev }; delete next[idx]; return next; });
     // Delay closing to allow click on dropdown items
@@ -520,8 +416,9 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
       };
       const { data } = await api.post('/api/alimentos-smae', payload);
       const newFood = data?.data || data;
-      if (_smaeCache) _smaeCache.push(newFood);
-      setAllAlimentos(prev => [...prev, newFood]);
+      await queryClient.cancelQueries({ queryKey: queryKeys.alimentosSmae });
+      queryClient.setQueryData<SmaeAlimento[]>(queryKeys.alimentosSmae, previous => [...(previous || []), newFood]);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.alimentosSmae });
       handleSelect(newFood);
       setShowQuickModal(false);
       setQuickGramos(''); setQuickPorcion('');
@@ -539,6 +436,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
   };
 
   // ─── Datos derivados para el badge del grupo ───────────────────────────────
+  const smaeGrupoKey = food?.grupo;
   const grupoColor = smaeGrupoKey ? (GRUPO_COLORS[smaeGrupoKey] || '#8a8a8a') : '#8a8a8a';
   const grupoLabel = smaeGrupoKey ? (GRUPO_LABELS[smaeGrupoKey] || smaeGrupoKey) : null;
   const hasSmae = smaeGrPorEq > 0;
@@ -555,37 +453,33 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
               type="text"
               value={query}
               onChange={(e) => {
-                hasUserTyped.current = true;
-                const val = e.target.value;
-                setQuery(val);
+                const value = e.target.value;
+                setQuery(value);
+                setIsFreeText(true);
+                if (normalizeSearch(value).length >= 2) openSearch();
+                else setShowDropdown(false);
 
-                if (val.trim() === '') {
-                  // Limpieza total: borra cantidad, suelta presupuesto y resetea tabla
-                  setSmaeGrPorEq(0);
-                  setSmaePiezasPorEq(0);
+                if (!value.trim()) {
                   setCantidad('');
                   setUnidad('GR');
-                  setEquivalencias([]);
-                  setSmaeGrupoKey('');
+                  setEquivalencias([{ cantidad: '', grupo: '' }]);
                   onUpdate({
                     descripcion: '', cantidad: '', unidad: 'GR', smaeGrPorEq: 0,
-                    equivalencias: [], eqCantidad: 0, eqGrupo: ''
+                    alimentoSmaeId: undefined, equivalencias: [], eqCantidad: 0, eqGrupo: '',
                   });
-                } else if (smaeGrPorEq > 0) {
-                  // Soltó el ancla SMAE escribiendo otra cosa: suelta el presupuesto para re-escala
-                  setSmaeGrPorEq(0);
-                  setSmaePiezasPorEq(0);
-                  setEquivalencias([]);
-                  setSmaeGrupoKey('');
+                } else if (smaeGrPorEq > 0 || ing.alimentoSmaeId) {
+                  setEquivalencias([{ cantidad: '', grupo: '' }]);
                   onUpdate({
-                    descripcion: val, smaeGrPorEq: 0, equivalencias: [],
-                    eqCantidad: 0, eqGrupo: ''
+                    descripcion: value, smaeGrPorEq: 0, alimentoSmaeId: undefined,
+                    equivalencias: [], eqCantidad: 0, eqGrupo: '',
                   });
                 } else {
-                  onUpdate({ descripcion: val });
+                  onUpdate({ descripcion: value });
                 }
               }}
-              onFocus={() => hasUserTyped.current && results.length > 0 && setShowDropdown(true)}
+              onFocus={() => {
+                if (isFreeText && searchText.length >= 2) openSearch();
+              }}
               placeholder="Buscar en catálogo SMAE o escribir libre..."
               className="w-full pl-8 pr-28 py-2 bg-bg-base rounded-[6px] text-[13px] font-semibold text-white outline-none border border-border-subtle focus:border-[#555] transition-colors placeholder:text-[#999] placeholder:font-medium"
             />
@@ -635,7 +529,10 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
                   </button>
                 );
               }) : (
-                <div className="p-3 text-[12px] text-[#888] text-center w-full">No se encontraron resultados</div>
+                <div role="status" className="p-3 text-[12px] text-[#888] text-center w-full">
+                  {isFetchingSmae ? 'Buscando en el catálogo SMAE…'
+                    : isSmaeError ? 'No se pudo consultar el catálogo SMAE' : 'No se encontraron resultados'}
+                </div>
               )}
             </div>
             {query.trim().length >= 2 && !readonlyCatalog && (
@@ -702,10 +599,10 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
           <input
             type="text"
             inputMode="decimal"
-            value={cantidad}
+            value={decimalDraft?.field === 'cantidad' ? decimalDraft.value : cantidad}
             onChange={(e) => handleCantidadChange(e.target.value)}
-            onFocus={() => isFocused.current = true}
-            onBlur={() => isFocused.current = false}
+            onFocus={startDecimalEdit}
+            onBlur={finishDecimalEdit}
             className={`w-full bg-bg-base px-2 py-2 rounded-[6px] text-[13px] font-bold text-center outline-none border transition-colors ${hasSmae ? 'text-[#90c2ff] border-[#90c2ff]/30 focus:border-[#90c2ff]' : 'text-white border-border-subtle focus:border-[#444]'}`}
             placeholder="0"
           />
@@ -717,7 +614,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
               value={unidad.toUpperCase().trim()}
               onChange={(e) => {
                 const nextUnit = e.target.value;
-                const currentEq = Number(equivalencias[0]?.cantidad) || 0;
+                const currentEq = decimalNumber(equivalencias[0]?.cantidad) || 0;
                 const amountPerEq = nextUnit === anchorUnit ? smaeGrPorEq : (nextUnit === smaeUnidadPorcion ? smaePiezasPorEq : 0);
                 setUnidad(nextUnit);
                 if (currentEq > 0 && amountPerEq > 0) {
@@ -749,7 +646,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
       <div className="space-y-1.5">
         <div className="flex items-center justify-between mb-1">
           <label className="text-[10px] uppercase tracking-wider text-text-muted">
-            Equivalencias{hasSmae ? ` (auto ↔ ${anchorUnit.toLowerCase()})` : ' (manual)'}
+            Equivalencias{portionPerEq > 0 ? ` (auto ↔ ${unidad.toLowerCase()})` : ' (manual)'}
           </label>
           <button type="button" onClick={addEquiv}
             className="flex items-center gap-1 text-[10px] text-[#90c2ff] hover:text-white transition-colors px-1.5 py-0.5 rounded hover:bg-[#1a2a3a]">
@@ -771,10 +668,10 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
               <input
                 type="text"
                 inputMode="decimal"
-                value={eq.cantidad.toString()}
+                value={decimalDraft?.field === idx ? decimalDraft.value : eq.cantidad.toString()}
                 onChange={(e) => handleEqChange(idx, e.target.value)}
-                onFocus={() => { isFocused.current = true; }}
-                onBlur={() => { isFocused.current = false; }}
+                onFocus={startDecimalEdit}
+                onBlur={finishDecimalEdit}
                 className={`w-16 bg-bg-base px-2 py-1.5 rounded-[6px] text-[13px] font-bold text-center outline-none border transition-colors flex-shrink-0 ${hasSmae && idx === 0 ? 'text-[#90c2ff] border-[#90c2ff]/30' : 'text-white border-border-subtle focus:border-[#444]'
                   }`}
                 placeholder="0"
@@ -828,7 +725,7 @@ export const SmaeIngredientePicker = ({ ingrediente: ing, index, gapByGroup, onU
         {/* Chip de ancla SMAE — muestra cuántos g = 1 eq */}
         {hasSmae && (
           <p className="text-[10px] text-[#555] italic">
-            📐 {Number(smaeGrPorEq.toFixed(2))} {smaeUnidadBase} = 1 eq · cambia cantidad o EQ y el otro se ajusta automático
+            📐 {Number(smaeGrPorEq.toFixed(2))} {smaeUnidadBase} = 1 eq{portionPerEq > 0 ? ' · cambia cantidad o EQ y el otro se ajusta automático' : ''}
           </p>
         )}
 

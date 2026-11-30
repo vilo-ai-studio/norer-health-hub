@@ -33,6 +33,8 @@ export const queryKeys = {
     all: () => ['platillos'] as const,
   },
 
+  alimentosSmae: ['alimentos-smae'] as const,
+
   dashboard: {
     /** Prefijo raíz para todo el dashboard */
     all: ['dashboard'] as const,

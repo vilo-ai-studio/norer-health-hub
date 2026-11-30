@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Search, Plus, Edit2, Trash2, X, Check, BookOpen, SlidersHorizontal, Minus } from 'lucide-react';
 import api from '@/lib/api';
 import { useToast } from '@/hooks/use-toast';
 import { NutritionLoader } from '@/components/ui/NutritionLoader';
-import { invalidateSmaeCache } from '@/components/SmaeIngredientePicker';
+import { queryKeys } from '@/lib/queryKeys';
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 interface EquivalenciaExtra {
@@ -394,6 +395,7 @@ const ModalAlimento = ({
 // ─── Página principal ─────────────────────────────────────────────────────────
 const EquivalenciasSMAE = () => {
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [alimentos, setAlimentos] = useState<AlimentoSMAE[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -441,15 +443,14 @@ const EquivalenciasSMAE = () => {
       if (editando) {
         await api.put(`/api/alimentos-smae/${editando.id}`, form);
         setAlimentos(prev => prev.map(a => a.id === editando.id ? { ...a, ...form } : a));
-        invalidateSmaeCache(); // Fuerza recarga del catálogo en SmaeIngredientePicker
         toast({ title: 'Alimento actualizado' });
       } else {
         const { data } = await api.post('/api/alimentos-smae', form);
         const nuevo = data?.data || data;
         setAlimentos(prev => [nuevo, ...prev]);
-        invalidateSmaeCache(); // Fuerza recarga del catálogo en SmaeIngredientePicker
         toast({ title: 'Alimento agregado al catálogo' });
       }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.alimentosSmae });
       setShowModal(false);
       setEditando(null);
     } catch (err: any) {
@@ -467,7 +468,7 @@ const EquivalenciasSMAE = () => {
     try {
       await api.delete(`/api/alimentos-smae/${a.id}`);
       setAlimentos(prev => prev.filter(x => x.id !== a.id));
-      invalidateSmaeCache(); // Fuerza recarga del catálogo en SmaeIngredientePicker
+      void queryClient.invalidateQueries({ queryKey: queryKeys.alimentosSmae });
       toast({ title: 'Alimento eliminado del catálogo' });
     } catch (err: any) {
       toast({ title: 'Error', description: 'No se pudo eliminar.', variant: 'destructive' });

@@ -155,8 +155,9 @@ const NewAssessment = () => {
   const [esqueHidratacionOpen, setEsqueHidratacionOpen] = useState(true);
   const [adjuntos, setAdjuntos] = useState<{ id: string; nombre: string; tipo: string; dataUrl: string }[]>([]);
 
+  const [objetivoConsulta, setObjetivoConsulta] = useState<string | null>(null);
   const [expediente, setExpediente] = useState({
-    objetivo: '', nivelActividad: '', gymOrigen: '', horaEntrenamiento: '', disciplina: '', frecuencia: '', tiempo: '',
+    nivelActividad: '', gymOrigen: '', horaEntrenamiento: '', disciplina: '', frecuencia: '', tiempo: '',
     porcentajeSedentario: '10', porcentajeLeve: '20', porcentajeModerado: '30', porcentajeIntenso: '40',
     patologia: '', cirugias: '', alergias: '', alimentosNoGustan: '', alimentosGustan: '',
     agua: '', estrenimiento: '', signosYSintomas: '', consumoAlcohol: '', tabaco: '',
@@ -308,6 +309,7 @@ const NewAssessment = () => {
     if (d.peso) setPeso(d.peso);
     if (d.estatura) setEstatura(d.estatura);
     if (d.pctGrasa) setPctGrasa(d.pctGrasa);
+    if (typeof d.objetivoConsulta === 'string') setObjetivoConsulta(d.objetivoConsulta);
     if (typeof d.consultaEnLinea === 'boolean') setConsultaEnLinea(d.consultaEnLinea);
     if (d.compositionMethod === 'BIOIMPEDANCIA' || d.compositionMethod === 'ANTROPOMETRIA') {
       setCompositionMethod(d.compositionMethod);
@@ -393,11 +395,11 @@ const NewAssessment = () => {
     // Re-llenar expediente desde datos del paciente
     const ej = p.ejercicio || p.datosEjercicio;
     const ant = p.antecedentes || {};
+    setObjetivoConsulta(lastVal?.objetivo ?? ej?.objetivo ?? '');
     setEjercicioActivo(ej?.activo !== false);
     setLaboratorio(laboratorioFromValoracion(lastVal));
     setLaboratorioAnteriorFecha(lastVal && hasLaboratorio(lastVal) ? lastVal.fecha : null);
     setExpediente({
-      objetivo: ej?.objetivo || '',
       nivelActividad: ej?.nivelActividad || '',
       gymOrigen: ej?.gymOrigen || '',
       horaEntrenamiento: ej?.horaEntrenamiento || '',
@@ -439,9 +441,9 @@ const NewAssessment = () => {
       ? [...temario, { id: '__comp__', tema: COMP_NOTES_MARKER, detalle: JSON.stringify(competencia) }]
       : temario;
     // adjuntos se excluyen del draft — base64 agota localStorage (5MB). Se pierden al recargar antes de guardar.
-    const draft = { step, peso, estatura, pctGrasa, consultaEnLinea, compositionMethod, bioimpedancia, laboratorio, ejercicioActivo, disciplinas, onlineMeasurements, comentarios, temario: temarioParaDraft, barridoData, habitos: serializeRecall24(habitos), dieteticaInheritanceVersion: DIETETICA_DRAFT_VERSION, fecha, hora, proximaSesion, tieneSuplementos, suplementos, suplementacionActiva, suplementosDetalle, notasLibres };
+    const draft = { step, peso, estatura, pctGrasa, consultaEnLinea, compositionMethod, bioimpedancia, laboratorio, ejercicioActivo, disciplinas, onlineMeasurements, comentarios, objetivoConsulta, temario: temarioParaDraft, barridoData, habitos: serializeRecall24(habitos), dieteticaInheritanceVersion: DIETETICA_DRAFT_VERSION, fecha, hora, proximaSesion, tieneSuplementos, suplementos, suplementacionActiva, suplementosDetalle, notasLibres };
     localStorage.setItem(`draft_assessment_${pacienteId}`, JSON.stringify(draft));
-  }, [step, peso, estatura, pctGrasa, consultaEnLinea, compositionMethod, bioimpedancia, laboratorio, ejercicioActivo, disciplinas, onlineMeasurements, comentarios, temario, competencia, barridoData, habitos, fecha, hora, proximaSesion, pacienteId, isGrasaModified, tieneSuplementos, suplementos, suplementacionActiva, suplementosDetalle, notasLibres, isEdit]);
+  }, [step, peso, estatura, pctGrasa, consultaEnLinea, compositionMethod, bioimpedancia, laboratorio, ejercicioActivo, disciplinas, onlineMeasurements, comentarios, objetivoConsulta, temario, competencia, barridoData, habitos, fecha, hora, proximaSesion, pacienteId, isGrasaModified, tieneSuplementos, suplementos, suplementacionActiva, suplementosDetalle, notasLibres, isEdit]);
 
   useEffect(() => {
     const fetchPatientAndData = async () => {
@@ -458,6 +460,8 @@ const NewAssessment = () => {
         setPaciente(p);
 
         const ej = p.ejercicio || p.datosEjercicio;
+        const val = valRes ? (valRes.data?.data || valRes.data) : null;
+        setObjetivoConsulta(isEdit ? val?.objetivo ?? null : p.valoraciones?.[0]?.objetivo ?? ej?.objetivo ?? '');
         setEjercicioActivo(ej?.activo !== false);
         const ant2 = p.antecedentes || {};
         setExpediente({
@@ -474,7 +478,6 @@ const NewAssessment = () => {
           tabaco: ant2.tabaco || '',
           cicloMenstrual: ant2.cicloMenstrual || '',
           historialProductos: ant2.historialProductos || '',
-          objetivo: p.datosEjercicio?.objetivo || ej?.objetivo || '',
           nivelActividad: p.datosEjercicio?.nivelActividad || ej?.nivelActividad || 'Sedentario',
           gymOrigen: p.datosEjercicio?.gymOrigen || ej?.gymOrigen || '',
           horaEntrenamiento: p.datosEjercicio?.horaEntrenamiento || ej?.horaEntrenamiento || '',
@@ -517,8 +520,6 @@ const NewAssessment = () => {
 
         if (isEdit) {
           try {
-            const val = valRes ? (valRes.data?.data || valRes.data) : null;
-
             if (val) {
               if (Array.isArray(val.dietetica)) {
                 setHabitos(normalizeRecall24(val.dietetica));
@@ -800,6 +801,7 @@ const NewAssessment = () => {
     const body: Record<string, any> = {
       fecha, hora,
       numeroValoracion,
+      ...(objetivoConsulta !== null && { objetivo: objetivoConsulta.trim() }),
       pesoActual: measurementStatuses.peso === 'REGISTRADA' && peso ? pesoNum : null,
       estatura: !consultaEnLinea && estatura ? (estaturaNum < 10 ? Math.round(estaturaNum * 100) : estaturaNum) : null,
       imc: !consultaEnLinea && measurementStatuses.peso === 'REGISTRADA' && imc > 0 ? parseFloat(imc.toFixed(2)) : null,
@@ -921,7 +923,6 @@ const NewAssessment = () => {
         try {
           await api.put(`/api/pacientes/${pacienteId}`, {
             ejercicio: {
-              objetivo: expediente.objetivo,
               nivelActividad: expediente.nivelActividad,
               gymOrigen: expediente.gymOrigen,
               horaEntrenamiento: expediente.horaEntrenamiento,
@@ -1353,8 +1354,16 @@ const NewAssessment = () => {
                       </label>
                     </div>
                     <div className="grid grid-cols-1 xs:grid-cols-2 md:grid-cols-3 gap-3">
+                      <label className="space-y-1">
+                        <span className="text-[10px] font-bold text-[#8a8a8a] uppercase tracking-widest">Objetivo de esta consulta</span>
+                        <input
+                          type="text"
+                          value={objetivoConsulta ?? ''}
+                          onChange={(e) => setObjetivoConsulta(e.target.value)}
+                          className="w-full bg-[#181818] rounded-[6px] px-3 py-2 text-[13px] font-medium text-white outline-none border border-[#333] focus:border-[#555] transition-colors"
+                        />
+                      </label>
                       {([
-                        { label: 'Objetivo', field: 'objetivo' },
                         { label: 'Gym / Lugar', field: 'gymOrigen' },
                         { label: 'Hora Entrenamiento', field: 'horaEntrenamiento' },
                       ] as { label: string; field: keyof typeof expediente }[]).map(({ label, field }) => (
